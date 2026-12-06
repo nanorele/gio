@@ -840,6 +840,7 @@ func (q *pointerQueue) deliverEnterLeaveEvents(handlers map[event.Tag]*handler, 
 		if p.dataSource != nil {
 			transSrc = &handlers[p.dataSource].filter.pointer
 		}
+		grabCursor := cursorUnset
 		hitCursor := q.hitTest(e.Position, func(n *hitNode) bool {
 			h, ok := handlers[n.tag]
 			if !ok {
@@ -851,6 +852,9 @@ func (q *pointerQueue) deliverEnterLeaveEvents(handlers map[event.Tag]*handler, 
 
 				if _, found := searchTag(p.handlers, n.tag); found {
 					add = true
+					if grabCursor == cursorUnset {
+						_, grabCursor = q.hit(n.area, e.Position)
+					}
 				}
 				if transSrc != nil {
 					if _, ok := firstMimeMatch(transSrc, &h.filter.pointer); ok {
@@ -873,6 +877,8 @@ func (q *pointerQueue) deliverEnterLeaveEvents(handlers map[event.Tag]*handler, 
 		// the hover-based cursor so it can still reflect drop targets.
 		if !p.pressed || p.dataSource != nil {
 			cursor = hitCursor
+		} else if grabCursor != cursorUnset {
+			cursor = grabCursor
 		}
 		if !p.pressed {
 			changed = true

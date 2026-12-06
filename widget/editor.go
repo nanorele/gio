@@ -571,7 +571,7 @@ func (e *Editor) command(gtx layout.Context, k key.Event) (EditorEvent, bool) {
 	}
 	switch k.Name {
 	case key.NameReturn, key.NameEnter:
-		if !e.ReadOnly {
+		if !e.ReadOnly && !e.SingleLine {
 			if e.Insert("\n") != 0 {
 				return ChangeEvent{}, true
 			}

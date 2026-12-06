@@ -13,6 +13,8 @@ import (
 	"github.com/nanorele/gio/op/clip"
 )
 
+var FocusRing func(gtx layout.Context, size image.Point)
+
 type Clickable struct {
 	click   gesture.Click
 	history []Press
@@ -80,6 +82,9 @@ func (b *Clickable) layout(t event.Tag, gtx layout.Context, w layout.Widget) lay
 	b.click.Add(gtx.Ops)
 	event.Op(gtx.Ops, t)
 	c.Add(gtx.Ops)
+	if FocusRing != nil && gtx.Focused(t) {
+		FocusRing(gtx, dims.Size)
+	}
 	return dims
 }
 
