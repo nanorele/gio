@@ -30,6 +30,8 @@ import (
 	"fmt"
 	"image"
 	"io"
+	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -92,6 +94,43 @@ type x11Window struct {
 		wmStateMaximizedHorz C.Atom
 
 		wmStateMaximizedVert C.Atom
+
+		wmStateHidden C.Atom
+
+		wmMoveResize C.Atom
+
+		motifHints C.Atom
+
+		incr C.Atom
+
+		uriList C.Atom
+
+		xdndAware      C.Atom
+		xdndEnter      C.Atom
+		xdndPosition   C.Atom
+		xdndStatus     C.Atom
+		xdndLeave      C.Atom
+		xdndDrop       C.Atom
+		xdndFinished   C.Atom
+		xdndSelection  C.Atom
+		xdndTypeList   C.Atom
+		xdndActionCopy C.Atom
+		xdndData       C.Atom
+	}
+
+	edge       int
+	edgeCursor bool
+
+	incr struct {
+		active bool
+		data   []byte
+	}
+
+	dnd struct {
+		source  C.Window
+		version C.long
+		files   bool
+		pos     f32.Point
 	}
 	metric unit.Metric
 	notify struct {
@@ -163,8 +202,6 @@ func (w *x11Window) Configure(options []Option) {
 	cnf := w.config
 	cnf.apply(w.metric, options)
 
-	cnf.Decorated = true
-
 	switch cnf.Mode {
 	case Fullscreen:
 		switch prev.Mode {
@@ -213,24 +250,25 @@ func (w *x11Window) Configure(options []Option) {
 			w.config.Size = cnf.Size
 			C.XResizeWindow(w.x, w.xw, C.uint(cnf.Size.X), C.uint(cnf.Size.Y))
 		}
-		if prev.MinSize != cnf.MinSize {
-			w.config.MinSize = cnf.MinSize
+	}
+	if prev.MinSize != cnf.MinSize || prev.MaxSize != cnf.MaxSize {
+		w.config.MinSize = cnf.MinSize
+		w.config.MaxSize = cnf.MaxSize
+		if cnf.MinSize != (image.Point{}) {
 			shints.min_width = C.int(cnf.MinSize.X)
 			shints.min_height = C.int(cnf.MinSize.Y)
-			shints.flags = C.PMinSize
+			shints.flags |= C.PMinSize
 		}
-		if prev.MaxSize != cnf.MaxSize {
-			w.config.MaxSize = cnf.MaxSize
+		if cnf.MaxSize != (image.Point{}) {
 			shints.max_width = C.int(cnf.MaxSize.X)
 			shints.max_height = C.int(cnf.MaxSize.Y)
-			shints.flags = shints.flags | C.PMaxSize
+			shints.flags |= C.PMaxSize
 		}
-		if shints.flags != 0 {
-			C.XSetWMNormalHints(w.x, w.xw, &shints)
-		}
+		C.XSetWMNormalHints(w.x, w.xw, &shints)
 	}
 	if cnf.Decorated != prev.Decorated {
 		w.config.Decorated = cnf.Decorated
+		w.setDecorated(cnf.Decorated)
 	}
 	w.ProcessEvent(ConfigEvent{Config: w.config})
 }
@@ -253,6 +291,18 @@ func (w *x11Window) setTitle(prev, cnf Config) {
 	}
 }
 
+func (w *x11Window) setDecorated(decorated bool) {
+	var hints [5]C.long
+	hints[0] = 2
+	if decorated {
+		hints[2] = 1
+	}
+	C.XChangeProperty(w.x, w.xw, w.atoms.motifHints, w.atoms.motifHints,
+		32, C.PropModeReplace,
+		(*C.uchar)(unsafe.Pointer(&hints)), C.int(len(hints)),
+	)
+}
+
 func (w *x11Window) Perform(acts system.Action) {
 	walkActions(acts, func(a system.Action) {
 		switch a {
@@ -260,11 +310,340 @@ func (w *x11Window) Perform(acts system.Action) {
 			w.center()
 		case system.ActionRaise:
 			w.raise()
+		case system.ActionMove:
+			if w.pointerBtns&pointer.ButtonPrimary == 0 || w.config.Mode == Fullscreen {
+				return
+			}
+			var root, child C.Window
+			var rx, ry, wx, wy C.int
+			var mask C.uint
+			if C.XQueryPointer(w.x, w.xw, &root, &child, &rx, &ry, &wx, &wy, &mask) == C.False {
+				return
+			}
+			w.moveResize(rx, ry, x11MoveResizeMove)
 		}
 	})
 	if acts&system.ActionClose != 0 {
 		w.close()
 	}
+}
+
+const (
+	x11MoveResizeTopLeft     = 0
+	x11MoveResizeTop         = 1
+	x11MoveResizeTopRight    = 2
+	x11MoveResizeRight       = 3
+	x11MoveResizeBottomRight = 4
+	x11MoveResizeBottom      = 5
+	x11MoveResizeBottomLeft  = 6
+	x11MoveResizeLeft        = 7
+	x11MoveResizeMove        = 8
+)
+
+func (w *x11Window) moveResize(rootX, rootY C.int, direction int) {
+	C.XUngrabPointer(w.x, C.CurrentTime)
+	var xev C.XEvent
+	ev := (*C.XClientMessageEvent)(unsafe.Pointer(&xev))
+	*ev = C.XClientMessageEvent{
+		_type:        C.ClientMessage,
+		display:      w.x,
+		window:       w.xw,
+		message_type: w.atoms.wmMoveResize,
+		format:       32,
+	}
+	data := (*[5]C.long)(unsafe.Pointer(&ev.data))
+	data[0] = C.long(rootX)
+	data[1] = C.long(rootY)
+	data[2] = C.long(direction)
+	data[3] = 1
+	data[4] = 1
+	C.XSendEvent(
+		w.x,
+		C.XDefaultRootWindow(w.x),
+		C.False,
+		C.SubstructureNotifyMask|C.SubstructureRedirectMask,
+		&xev,
+	)
+	C.XFlush(w.x)
+	w.pointerBtns = 0
+	w.ProcessEvent(pointer.Event{Kind: pointer.Cancel})
+}
+
+func (w *x11Window) resizeEdge(x, y int) (int, pointer.Cursor) {
+	if w.config.Mode != Windowed || w.config.Decorated {
+		return -1, pointer.CursorDefault
+	}
+	if max := w.config.MaxSize; max != (image.Point{}) && max == w.config.MinSize {
+		return -1, pointer.CursorDefault
+	}
+	border := w.metric.Dp(4)
+	if border < 3 {
+		border = 3
+	}
+	size := w.config.Size
+	north := y < border
+	south := y >= size.Y-border
+	west := x < border
+	east := x >= size.X-border
+	switch {
+	case north && west:
+		return x11MoveResizeTopLeft, pointer.CursorNorthWestResize
+	case north && east:
+		return x11MoveResizeTopRight, pointer.CursorNorthEastResize
+	case south && west:
+		return x11MoveResizeBottomLeft, pointer.CursorSouthWestResize
+	case south && east:
+		return x11MoveResizeBottomRight, pointer.CursorSouthEastResize
+	case north:
+		return x11MoveResizeTop, pointer.CursorNorthResize
+	case south:
+		return x11MoveResizeBottom, pointer.CursorSouthResize
+	case west:
+		return x11MoveResizeLeft, pointer.CursorWestResize
+	case east:
+		return x11MoveResizeRight, pointer.CursorEastResize
+	}
+	return -1, pointer.CursorDefault
+}
+
+func (w *x11Window) updateEdgeCursor(x, y int) {
+	edge, cursor := w.resizeEdge(x, y)
+	if w.pointerBtns != 0 {
+		edge = -1
+	}
+	if edge < 0 {
+		if w.edgeCursor {
+			w.edgeCursor = false
+			w.SetCursor(w.cursor)
+		}
+		return
+	}
+	if w.edgeCursor && w.edge == edge {
+		return
+	}
+	w.edge = edge
+	w.edgeCursor = true
+	cname := C.CString(xCursor[cursor])
+	defer C.free(unsafe.Pointer(cname))
+	if c := C.XcursorLibraryLoadCursor(w.x, cname); c != 0 {
+		C.XDefineCursor(w.x, w.xw, c)
+	}
+}
+
+func (w *x11Window) readWMState() {
+	var (
+		actualType   C.Atom
+		actualFormat C.int
+		nitems       C.ulong
+		bytesAfter   C.ulong
+		prop         *C.uchar
+	)
+	if C.XGetWindowProperty(w.x, w.xw, w.atoms.wmState, 0, 1024, C.False, w.atoms.atom,
+		&actualType, &actualFormat, &nitems, &bytesAfter, &prop) != C.Success {
+		return
+	}
+	var horz, vert, full, hidden bool
+	if prop != nil {
+		if actualFormat == 32 {
+			for _, a := range unsafe.Slice((*C.Atom)(unsafe.Pointer(prop)), int(nitems)) {
+				switch a {
+				case w.atoms.wmStateMaximizedHorz:
+					horz = true
+				case w.atoms.wmStateMaximizedVert:
+					vert = true
+				case w.atoms.wmStateFullscreen:
+					full = true
+				case w.atoms.wmStateHidden:
+					hidden = true
+				}
+			}
+		}
+		C.XFree(unsafe.Pointer(prop))
+	}
+	mode := Windowed
+	switch {
+	case hidden:
+		mode = Minimized
+	case full:
+		mode = Fullscreen
+	case horz && vert:
+		mode = Maximized
+	}
+	if mode != w.config.Mode {
+		w.config.Mode = mode
+		w.ProcessEvent(ConfigEvent{Config: w.config})
+	}
+}
+
+func (w *x11Window) sendXdnd(target C.Window, msg C.Atom, d1, d2, d3, d4 C.long) {
+	var xev C.XEvent
+	ev := (*C.XClientMessageEvent)(unsafe.Pointer(&xev))
+	*ev = C.XClientMessageEvent{
+		_type:        C.ClientMessage,
+		display:      w.x,
+		window:       target,
+		message_type: msg,
+		format:       32,
+	}
+	data := (*[5]C.long)(unsafe.Pointer(&ev.data))
+	data[0] = C.long(w.xw)
+	data[1] = d1
+	data[2] = d2
+	data[3] = d3
+	data[4] = d4
+	C.XSendEvent(w.x, target, C.False, C.NoEventMask, &xev)
+	C.XFlush(w.x)
+}
+
+func (w *x11Window) xdndHasFiles(source C.Window, data *[5]C.long) bool {
+	if data[1]&1 == 0 {
+		for _, t := range data[2:5] {
+			if C.Atom(t) == w.atoms.uriList {
+				return true
+			}
+		}
+		return false
+	}
+	var (
+		actualType   C.Atom
+		actualFormat C.int
+		nitems       C.ulong
+		bytesAfter   C.ulong
+		prop         *C.uchar
+	)
+	if C.XGetWindowProperty(w.x, source, w.atoms.xdndTypeList, 0, 1024, C.False, w.atoms.atom,
+		&actualType, &actualFormat, &nitems, &bytesAfter, &prop) != C.Success || prop == nil {
+		return false
+	}
+	defer C.XFree(unsafe.Pointer(prop))
+	if actualFormat != 32 {
+		return false
+	}
+	for _, a := range unsafe.Slice((*C.Atom)(unsafe.Pointer(prop)), int(nitems)) {
+		if a == w.atoms.uriList {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *x11Window) handleXdnd(cevt *C.XClientMessageEvent) bool {
+	data := (*[5]C.long)(unsafe.Pointer(&cevt.data))
+	switch cevt.message_type {
+	case w.atoms.xdndEnter:
+		w.dnd.source = C.Window(data[0])
+		w.dnd.version = (data[1] >> 24) & 0xff
+		w.dnd.files = w.xdndHasFiles(w.dnd.source, data)
+	case w.atoms.xdndPosition:
+		source := C.Window(data[0])
+		rootX, rootY := C.int((data[2]>>16)&0xffff), C.int(data[2]&0xffff)
+		var child C.Window
+		var x, y C.int
+		C.XTranslateCoordinates(w.x, C.XDefaultRootWindow(w.x), w.xw, rootX, rootY, &x, &y, &child)
+		w.dnd.pos = f32.Point{X: float32(x), Y: float32(y)}
+		var accept, action C.long
+		if w.dnd.files {
+			accept = 1 | 2
+			action = C.long(w.atoms.xdndActionCopy)
+			w.ProcessEvent(DragFilesEvent{Position: w.dnd.pos, Active: true})
+		}
+		w.sendXdnd(source, w.atoms.xdndStatus, accept, 0, 0, action)
+	case w.atoms.xdndLeave:
+		if w.dnd.files {
+			w.ProcessEvent(DragFilesEvent{Active: false})
+		}
+		w.dnd.source = 0
+		w.dnd.files = false
+	case w.atoms.xdndDrop:
+		source := C.Window(data[0])
+		if !w.dnd.files {
+			w.sendXdnd(source, w.atoms.xdndFinished, 0, 0, 0, 0)
+			break
+		}
+		w.dnd.source = source
+		t := C.Time(C.CurrentTime)
+		if w.dnd.version >= 1 {
+			t = C.Time(data[2])
+		}
+		C.XDeleteProperty(w.x, w.xw, w.atoms.xdndData)
+		C.XConvertSelection(w.x, w.atoms.xdndSelection, w.atoms.uriList, w.atoms.xdndData, w.xw, t)
+	default:
+		return false
+	}
+	return true
+}
+
+func (w *x11Window) finishXdnd(cevt *C.XSelectionEvent) {
+	source := w.dnd.source
+	pos := w.dnd.pos
+	w.dnd.source = 0
+	w.dnd.files = false
+	var paths []string
+	if cevt.property != C.None {
+		if raw, _, ok := w.readProperty(w.atoms.xdndData); ok {
+			paths = parseURIList(string(raw))
+		}
+	}
+	var ok, action C.long
+	if len(paths) > 0 {
+		ok = 1
+		action = C.long(w.atoms.xdndActionCopy)
+	}
+	if source != 0 {
+		w.sendXdnd(source, w.atoms.xdndFinished, ok, action, 0, 0)
+	}
+	w.ProcessEvent(DragFilesEvent{Active: false})
+	if len(paths) > 0 {
+		w.ProcessEvent(DropFilesEvent{Paths: paths, Position: pos})
+	}
+}
+
+func parseURIList(s string) []string {
+	var paths []string
+	for _, line := range strings.Split(s, "\n") {
+		line = strings.TrimSpace(strings.TrimRight(line, "\x00"))
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		u, err := url.Parse(line)
+		if err != nil || u.Scheme != "file" || u.Path == "" {
+			continue
+		}
+		paths = append(paths, u.Path)
+	}
+	return paths
+}
+
+func (w *x11Window) readProperty(prop C.Atom) ([]byte, C.Atom, bool) {
+	var (
+		actualType   C.Atom
+		actualFormat C.int
+		nitems       C.ulong
+		bytesAfter   C.ulong
+		value        *C.uchar
+	)
+	if C.XGetWindowProperty(w.x, w.xw, prop, 0, 1<<28, C.True, C.AnyPropertyType,
+		&actualType, &actualFormat, &nitems, &bytesAfter, &value) != C.Success {
+		return nil, 0, false
+	}
+	if value == nil {
+		return nil, actualType, actualType != C.None
+	}
+	defer C.XFree(unsafe.Pointer(value))
+	if actualFormat != 8 {
+		return nil, actualType, true
+	}
+	return C.GoBytes(unsafe.Pointer(value), C.int(nitems)), actualType, true
+}
+
+func (w *x11Window) deliverClipboard(content []byte) {
+	str := string(content)
+	w.ProcessEvent(transfer.DataEvent{
+		Type: "application/text",
+		Open: func() io.ReadCloser {
+			return io.NopCloser(strings.NewReader(str))
+		},
+	})
 }
 
 func (w *x11Window) center() {
@@ -305,6 +684,10 @@ func (w *x11Window) raise() {
 }
 
 func (w *x11Window) SetCursor(cursor pointer.Cursor) {
+	if w.edgeCursor {
+		w.cursor = cursor
+		return
+	}
 	if cursor == pointer.CursorNone {
 		w.cursor = cursor
 		C.XFixesHideCursor(w.x, w.xw)
@@ -575,10 +958,19 @@ func (h *x11EventHandler) handleEvents() bool {
 				ev.Kind = pointer.Release
 			}
 			var btn pointer.Buttons
-			const scrollScale = 10
+			const scrollScale = 120
+			if bevt.button >= C.Button4 && bevt.button <= 7 && _type == C.ButtonRelease {
+				continue
+			}
 			switch bevt.button {
 			case C.Button1:
 				btn = pointer.ButtonPrimary
+				if _type == C.ButtonPress {
+					if edge, _ := w.resizeEdge(int(bevt.x), int(bevt.y)); edge >= 0 {
+						w.moveResize(bevt.x_root, bevt.y_root, edge)
+						continue
+					}
+				}
 			case C.Button2:
 				btn = pointer.ButtonTertiary
 			case C.Button3:
@@ -602,11 +994,11 @@ func (h *x11EventHandler) handleEvents() bool {
 			case 6:
 
 				ev.Kind = pointer.Scroll
-				ev.Scroll.X = -scrollScale * 2
+				ev.Scroll.X = -scrollScale
 			case 7:
 
 				ev.Kind = pointer.Scroll
-				ev.Scroll.X = +scrollScale * 2
+				ev.Scroll.X = +scrollScale
 			default:
 				continue
 			}
@@ -620,6 +1012,7 @@ func (h *x11EventHandler) handleEvents() bool {
 			w.ProcessEvent(ev)
 		case C.MotionNotify:
 			mevt := (*C.XMotionEvent)(unsafe.Pointer(xev))
+			w.updateEdgeCursor(int(mevt.x), int(mevt.y))
 			w.ProcessEvent(pointer.Event{
 				Kind:    pointer.Move,
 				Source:  pointer.Mouse,
@@ -631,6 +1024,14 @@ func (h *x11EventHandler) handleEvents() bool {
 				Time:      time.Duration(mevt.time) * time.Millisecond,
 				Modifiers: w.xkb.Modifiers(),
 			})
+		case C.LeaveNotify:
+			if w.edgeCursor {
+				w.edgeCursor = false
+				w.SetCursor(w.cursor)
+			}
+			if w.pointerBtns == 0 {
+				w.ProcessEvent(pointer.Event{Kind: pointer.Cancel})
+			}
 		case C.Expose:
 
 			redraw = (*C.XExposeEvent)(unsafe.Pointer(xev)).count == 0
@@ -647,8 +1048,30 @@ func (h *x11EventHandler) handleEvents() bool {
 				w.ProcessEvent(ConfigEvent{Config: w.config})
 			}
 
+		case C.PropertyNotify:
+			pevt := (*C.XPropertyEvent)(unsafe.Pointer(xev))
+			switch {
+			case pevt.atom == w.atoms.wmState:
+				w.readWMState()
+			case pevt.atom == w.atoms.clipboardContent && pevt.state == C.PropertyNewValue && w.incr.active:
+				chunk, _, ok := w.readProperty(w.atoms.clipboardContent)
+				if !ok || len(chunk) == 0 {
+					content := w.incr.data
+					w.incr.active = false
+					w.incr.data = nil
+					if ok {
+						w.deliverClipboard(content)
+					}
+					break
+				}
+				w.incr.data = append(w.incr.data, chunk...)
+			}
 		case C.SelectionNotify:
 			cevt := (*C.XSelectionEvent)(unsafe.Pointer(xev))
+			if cevt.selection == w.atoms.xdndSelection {
+				w.finishXdnd(cevt)
+				break
+			}
 			prop := w.atoms.clipboardContent
 			if cevt.property != prop {
 				break
@@ -656,22 +1079,20 @@ func (h *x11EventHandler) handleEvents() bool {
 			if cevt.selection != w.atoms.clipboard {
 				break
 			}
-			var text C.XTextProperty
-			if st := C.XGetTextProperty(w.x, w.xw, &text, prop); st == 0 {
-
+			w.incr.active = false
+			w.incr.data = nil
+			content, typ, ok := w.readProperty(prop)
+			if !ok {
 				break
 			}
-			if text.format != 8 || text.encoding != w.atoms.utf8string {
-
+			if typ == w.atoms.incr {
+				w.incr.active = true
 				break
 			}
-			str := C.GoStringN((*C.char)(unsafe.Pointer(text.value)), C.int(text.nitems))
-			w.ProcessEvent(transfer.DataEvent{
-				Type: "application/text",
-				Open: func() io.ReadCloser {
-					return io.NopCloser(strings.NewReader(str))
-				},
-			})
+			if typ != w.atoms.utf8string && typ != w.atoms.plaintext && typ != C.XA_STRING {
+				break
+			}
+			w.deliverClipboard(content)
 		case C.SelectionRequest:
 			cevt := (*C.XSelectionRequestEvent)(unsafe.Pointer(xev))
 			if (cevt.selection != w.atoms.clipboard && cevt.selection != w.atoms.primary) || cevt.property == C.None {
@@ -722,6 +1143,9 @@ func (h *x11EventHandler) handleEvents() bool {
 			}
 		case C.ClientMessage:
 			cevt := (*C.XClientMessageEvent)(unsafe.Pointer(xev))
+			if w.handleXdnd(cevt) {
+				break
+			}
 			switch *(*C.long)(unsafe.Pointer(&cevt.data)) {
 			case C.long(w.atoms.evDelWindow):
 				w.shutdown(nil)
@@ -786,8 +1210,8 @@ func newX11Window(gioWin *callbacks, options []Option) error {
 		event_mask: C.ExposureMask | C.FocusChangeMask |
 			C.KeyPressMask | C.KeyReleaseMask |
 			C.ButtonPressMask | C.ButtonReleaseMask |
-			C.PointerMotionMask |
-			C.StructureNotifyMask,
+			C.PointerMotionMask | C.LeaveWindowMask |
+			C.StructureNotifyMask | C.PropertyChangeMask,
 		background_pixmap: C.None,
 		override_redirect: C.False,
 	}
@@ -802,7 +1226,8 @@ func newX11Window(gioWin *callbacks, options []Option) error {
 		xkb:          xkb,
 		xkbEventBase: xkbEventBase,
 		wakeups:      make(chan struct{}, 1),
-		config:       Config{Size: cnf.Size},
+		config:       Config{Size: cnf.Size, Decorated: true},
+		edge:         -1,
 	}
 	w.handler = x11EventHandler{w: w, xev: new(C.XEvent), text: make([]byte, 4)}
 	w.notify.read = pipe[0]
@@ -840,7 +1265,36 @@ func newX11Window(gioWin *callbacks, options []Option) error {
 	w.atoms.wmStateMaximizedHorz = w.atom("_NET_WM_STATE_MAXIMIZED_HORZ", false)
 	w.atoms.wmStateMaximizedVert = w.atom("_NET_WM_STATE_MAXIMIZED_VERT", false)
 
+	w.atoms.wmStateHidden = w.atom("_NET_WM_STATE_HIDDEN", false)
+	w.atoms.wmMoveResize = w.atom("_NET_WM_MOVERESIZE", false)
+	w.atoms.motifHints = w.atom("_MOTIF_WM_HINTS", false)
+	w.atoms.incr = w.atom("INCR", false)
+	w.atoms.uriList = w.atom("text/uri-list", false)
+	w.atoms.xdndAware = w.atom("XdndAware", false)
+	w.atoms.xdndEnter = w.atom("XdndEnter", false)
+	w.atoms.xdndPosition = w.atom("XdndPosition", false)
+	w.atoms.xdndStatus = w.atom("XdndStatus", false)
+	w.atoms.xdndLeave = w.atom("XdndLeave", false)
+	w.atoms.xdndDrop = w.atom("XdndDrop", false)
+	w.atoms.xdndFinished = w.atom("XdndFinished", false)
+	w.atoms.xdndSelection = w.atom("XdndSelection", false)
+	w.atoms.xdndTypeList = w.atom("XdndTypeList", false)
+	w.atoms.xdndActionCopy = w.atom("XdndActionCopy", false)
+	w.atoms.xdndData = w.atom("GIO_XDND_DATA", false)
+
 	C.XSetWMProtocols(dpy, win, &w.atoms.evDelWindow, 1)
+
+	xdndVersion := C.long(5)
+	C.XChangeProperty(dpy, win, w.atoms.xdndAware, w.atoms.atom,
+		32, C.PropModeReplace,
+		(*C.uchar)(unsafe.Pointer(&xdndVersion)), 1,
+	)
+
+	pid := C.long(os.Getpid())
+	C.XChangeProperty(dpy, win, w.atom("_NET_WM_PID", false), C.XA_CARDINAL,
+		32, C.PropModeReplace,
+		(*C.uchar)(unsafe.Pointer(&pid)), 1,
+	)
 
 	C.XMapWindow(dpy, win)
 	w.Configure(options)

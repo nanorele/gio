@@ -1053,6 +1053,12 @@ loop:
 		case ops.TypePaint:
 
 			t, off := transformOffset(state.t)
+			if sx, hx, ox, hy, sy, oy := t.Elems(); state.matType == materialColor {
+				t = f32.AffineId()
+			} else if sx == 1 && sy == 1 && hx == 0 && hy == 0 {
+				off = off.Add(f32.Pt(ox, oy))
+				t = f32.AffineId()
+			}
 
 			inf := float32(1e6)
 			dst := f32.Rect(-inf, -inf, inf, inf)

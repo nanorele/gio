@@ -159,7 +159,13 @@ func (x *Context) DispatchKey(keyCode uint32, state key.State) (events []event.E
 		x.utf8Buf = make([]byte, 1)
 	}
 	sym := C.xkb_state_key_get_one_sym(x.state, kc)
-	if name, ok := convertKeysym(sym); ok {
+	name, ok := convertKeysym(sym)
+	if !ok {
+		if latin, found := x.latinKeysym(kc); found {
+			name, ok = convertKeysym(latin)
+		}
+	}
+	if ok {
 		cmd := key.Event{
 			Name:      name,
 			Modifiers: x.Modifiers(),
@@ -205,6 +211,23 @@ func (x *Context) DispatchKey(keyCode uint32, state key.State) (events []event.E
 		events = append(events, key.EditEvent{Text: string(str)})
 	}
 	return
+}
+
+func (x *Context) latinKeysym(kc C.xkb_keycode_t) (C.xkb_keysym_t, bool) {
+	if x.keyMap == nil {
+		return 0, false
+	}
+	n := C.xkb_keymap_num_layouts_for_key(x.keyMap, kc)
+	for layout := C.xkb_layout_index_t(0); layout < n; layout++ {
+		var syms *C.xkb_keysym_t
+		if C.xkb_keymap_key_get_syms_by_level(x.keyMap, kc, layout, 0, &syms) < 1 || syms == nil {
+			continue
+		}
+		if s := *syms; ' ' < s && s <= '~' {
+			return s, true
+		}
+	}
+	return 0, false
 }
 
 func (x *Context) charsForKeycode(keyCode C.xkb_keycode_t) []byte {
@@ -330,11 +353,9 @@ func convertKeysym(s C.xkb_keysym_t) (key.Name, bool) {
 	case C.XKB_KEY_KP_Down:
 		n = key.NameDownArrow
 	case C.XKB_KEY_KP_Prior:
-
-		return "", false
+		n = key.NamePageUp
 	case C.XKB_KEY_KP_Next:
-
-		return "", false
+		n = key.NamePageDown
 	case C.XKB_KEY_KP_End:
 		n = key.NameEnd
 	case C.XKB_KEY_KP_Begin:
