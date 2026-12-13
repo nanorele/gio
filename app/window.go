@@ -726,7 +726,7 @@ func (w *Window) processEvent(e event.Event) bool {
 }
 
 func (w *Window) Event() event.Event {
-	if w.driver == nil {
+	if w.driver == nil && w.coalesced.destroy == nil {
 		w.init()
 	}
 	if w.driver == nil {
@@ -765,6 +765,9 @@ func (w *Window) init() {
 	w.initialOpts = nil
 	var cnf Config
 	cnf.apply(unit.Metric{}, options)
+	if !cnf.Decorated {
+		options = append(options, decoHeightOpt(0))
+	}
 
 	w.nocontext = cnf.CustomRenderer
 	w.decorations.Theme = theme

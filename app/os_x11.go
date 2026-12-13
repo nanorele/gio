@@ -15,12 +15,29 @@ package app
 #include <X11/Xlib.h>
 #include <X11/Xatom.h>
 #include <X11/Xutil.h>
+#include <X11/Xproto.h>
 #include <X11/Xresource.h>
 #include <X11/XKBlib.h>
 #include <X11/Xlib-xcb.h>
 #include <X11/extensions/Xfixes.h>
 #include <X11/Xcursor/Xcursor.h>
 #include <xkbcommon/xkbcommon-x11.h>
+
+static XErrorHandler gio_x11_prev_error_handler;
+
+static int gio_x11_on_error(Display *dpy, XErrorEvent *err) {
+	if (err->error_code == BadMatch && err->request_code == X_SetInputFocus) {
+		return 0;
+	}
+	if (gio_x11_prev_error_handler != NULL) {
+		return gio_x11_prev_error_handler(dpy, err);
+	}
+	return 0;
+}
+
+static void gio_x11_install_error_handler(void) {
+	gio_x11_prev_error_handler = XSetErrorHandler(gio_x11_on_error);
+}
 
 */
 import "C"
@@ -30,7 +47,6 @@ import (
 	"fmt"
 	"image"
 	"io"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -63,6 +79,7 @@ type x11Window struct {
 	xkb          *xkb.Context
 	xkbEventBase C.int
 	xw           C.Window
+	xfocus       C.Window
 
 	atoms struct {
 		utf8string C.Atom
@@ -143,6 +160,7 @@ type x11Window struct {
 
 	clipboard struct {
 		content []byte
+		reading time.Time
 	}
 	cursor pointer.Cursor
 	config Config
@@ -185,7 +203,13 @@ func (w *x11Window) SetAnimating(anim bool) {
 	w.animating = anim
 }
 
+const clipboardReadTimeout = 2 * time.Second
+
 func (w *x11Window) ReadClipboard() {
+	if r := w.clipboard.reading; !r.IsZero() && time.Since(r) < clipboardReadTimeout {
+		return
+	}
+	w.clipboard.reading = time.Now()
 	C.XDeleteProperty(w.x, w.xw, w.atoms.clipboardContent)
 	C.XConvertSelection(w.x, w.atoms.clipboard, w.atoms.utf8string, w.atoms.clipboardContent, w.xw, C.CurrentTime)
 }
@@ -598,22 +622,6 @@ func (w *x11Window) finishXdnd(cevt *C.XSelectionEvent) {
 	}
 }
 
-func parseURIList(s string) []string {
-	var paths []string
-	for _, line := range strings.Split(s, "\n") {
-		line = strings.TrimSpace(strings.TrimRight(line, "\x00"))
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		u, err := url.Parse(line)
-		if err != nil || u.Scheme != "file" || u.Path == "" {
-			continue
-		}
-		paths = append(paths, u.Path)
-	}
-	return paths
-}
-
 func (w *x11Window) readProperty(prop C.Atom) ([]byte, C.Atom, bool) {
 	var (
 		actualType   C.Atom
@@ -872,6 +880,38 @@ func (w *x11Window) dispatch() {
 	}
 }
 
+func (w *x11Window) focusChange(e *C.XFocusChangeEvent) (focused, ok bool) {
+	in := e._type == C.FocusIn
+	if e.window == w.xfocus {
+		return in, true
+	}
+	switch e.detail {
+	case C.NotifyAncestor, C.NotifyNonlinear:
+	case C.NotifyInferior:
+		if !in {
+			return false, false
+		}
+	default:
+		return false, false
+	}
+	if in && w.xfocus != 0 {
+		C.XSetInputFocus(w.x, w.xfocus, C.RevertToParent, C.CurrentTime)
+	}
+	return in, true
+}
+
+func (w *x11Window) reclaimFocus() {
+	if w.xfocus == 0 {
+		return
+	}
+	var focus C.Window
+	var revert C.int
+	C.XGetInputFocus(w.x, &focus, &revert)
+	if focus != w.xfocus {
+		C.XSetInputFocus(w.x, w.xfocus, C.RevertToParent, C.CurrentTime)
+	}
+}
+
 func (w *x11Window) destroy() {
 	if w.notify.write != 0 {
 		syscall.Close(w.notify.write)
@@ -962,6 +1002,9 @@ func (h *x11EventHandler) handleEvents() bool {
 			if bevt.button >= C.Button4 && bevt.button <= 7 && _type == C.ButtonRelease {
 				continue
 			}
+			if _type == C.ButtonPress && bevt.button <= C.Button3 {
+				w.reclaimFocus()
+			}
 			switch bevt.button {
 			case C.Button1:
 				btn = pointer.ButtonPrimary
@@ -1035,12 +1078,12 @@ func (h *x11EventHandler) handleEvents() bool {
 		case C.Expose:
 
 			redraw = (*C.XExposeEvent)(unsafe.Pointer(xev)).count == 0
-		case C.FocusIn:
-			w.config.Focused = true
-			w.ProcessEvent(ConfigEvent{Config: w.config})
-		case C.FocusOut:
-			w.config.Focused = false
-			w.ProcessEvent(ConfigEvent{Config: w.config})
+		case C.FocusIn, C.FocusOut:
+			fevt := (*C.XFocusChangeEvent)(unsafe.Pointer(xev))
+			if focused, ok := w.focusChange(fevt); ok && focused != w.config.Focused {
+				w.config.Focused = focused
+				w.ProcessEvent(ConfigEvent{Config: w.config})
+			}
 		case C.ConfigureNotify:
 			cevt := (*C.XConfigureEvent)(unsafe.Pointer(xev))
 			if sz := image.Pt(int(cevt.width), int(cevt.height)); sz != w.config.Size {
@@ -1055,10 +1098,12 @@ func (h *x11EventHandler) handleEvents() bool {
 				w.readWMState()
 			case pevt.atom == w.atoms.clipboardContent && pevt.state == C.PropertyNewValue && w.incr.active:
 				chunk, _, ok := w.readProperty(w.atoms.clipboardContent)
+				w.clipboard.reading = time.Now()
 				if !ok || len(chunk) == 0 {
 					content := w.incr.data
 					w.incr.active = false
 					w.incr.data = nil
+					w.clipboard.reading = time.Time{}
 					if ok {
 						w.deliverClipboard(content)
 					}
@@ -1073,20 +1118,23 @@ func (h *x11EventHandler) handleEvents() bool {
 				break
 			}
 			prop := w.atoms.clipboardContent
-			if cevt.property != prop {
+			if cevt.selection != w.atoms.clipboard {
 				break
 			}
-			if cevt.selection != w.atoms.clipboard {
+			if cevt.property != prop {
+				w.clipboard.reading = time.Time{}
 				break
 			}
 			w.incr.active = false
 			w.incr.data = nil
 			content, typ, ok := w.readProperty(prop)
-			if !ok {
+			if ok && typ == w.atoms.incr {
+				w.incr.active = true
+				w.clipboard.reading = time.Now()
 				break
 			}
-			if typ == w.atoms.incr {
-				w.incr.active = true
+			w.clipboard.reading = time.Time{}
+			if !ok {
 				break
 			}
 			if typ != w.atoms.utf8string && typ != w.atoms.plaintext && typ != C.XA_STRING {
@@ -1174,6 +1222,7 @@ func newX11Window(gioWin *callbacks, options []Option) error {
 		if C.XInitThreads() == 0 {
 			err = errors.New("x11: threads init failed")
 		}
+		C.gio_x11_install_error_handler()
 		C.XrmInitialize()
 	})
 	if err != nil {
@@ -1220,8 +1269,14 @@ func newX11Window(gioWin *callbacks, options []Option) error {
 		0, C.CopyFromParent, C.InputOutput, nil,
 		C.CWEventMask|C.CWBackPixmap|C.CWOverrideRedirect, &swa)
 
+	fswa := C.XSetWindowAttributes{
+		event_mask: C.KeyPressMask | C.KeyReleaseMask | C.FocusChangeMask,
+	}
+	focusWin := C.XCreateWindow(dpy, win, -10, -10, 1, 1, 0, 0, C.InputOnly, nil, C.CWEventMask, &fswa)
+	C.XMapWindow(dpy, focusWin)
+
 	w := &x11Window{
-		w: gioWin, x: dpy, xw: win,
+		w: gioWin, x: dpy, xw: win, xfocus: focusWin,
 		metric:       cfg,
 		xkb:          xkb,
 		xkbEventBase: xkbEventBase,

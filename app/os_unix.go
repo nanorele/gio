@@ -4,8 +4,12 @@ package app
 
 import (
 	"errors"
+	"net/url"
+	"strconv"
+	"strings"
 	"unsafe"
 
+	"github.com/nanorele/gio/io/key"
 	"github.com/nanorele/gio/io/pointer"
 )
 
@@ -21,6 +25,13 @@ func (x X11ViewEvent) Valid() bool {
 	return x != (X11ViewEvent{})
 }
 
+func (x X11ViewEvent) PortalHandle() (string, func()) {
+	if !x.Valid() {
+		return "", func() {}
+	}
+	return "x11:" + strconv.FormatUint(uint64(x.Window), 16), func() {}
+}
+
 type WaylandViewEvent struct {
 	Display unsafe.Pointer
 
@@ -31,6 +42,12 @@ func (WaylandViewEvent) implementsViewEvent() {}
 func (WaylandViewEvent) ImplementsEvent()     {}
 func (w WaylandViewEvent) Valid() bool {
 	return w != (WaylandViewEvent{})
+}
+
+type WaylandKeyboardTap struct {
+	Keymap    func(format uint32, keymap []byte)
+	Key       func(keycode uint32, pressed bool, name key.Name, mods key.Modifiers) bool
+	Modifiers func(depressed, latched, locked, group uint32)
 }
 
 func osMain() {
@@ -88,4 +105,20 @@ var xCursor = [...]string{
 	pointer.CursorSouthResize:              "bottom_side",
 	pointer.CursorNorthEastSouthWestResize: "fd_double_arrow",
 	pointer.CursorNorthWestSouthEastResize: "bd_double_arrow",
+}
+
+func parseURIList(s string) []string {
+	var paths []string
+	for _, line := range strings.Split(s, "\n") {
+		line = strings.TrimSpace(strings.TrimRight(line, "\x00"))
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		u, err := url.Parse(line)
+		if err != nil || u.Scheme != "file" || u.Path == "" {
+			continue
+		}
+		paths = append(paths, u.Path)
+	}
+	return paths
 }

@@ -150,6 +150,20 @@ func (x *Context) Modifiers() key.Modifiers {
 	return mods
 }
 
+func (x *Context) KeyName(keyCode uint32) (key.Name, bool) {
+	if x.state == nil {
+		return "", false
+	}
+	kc := C.xkb_keycode_t(keyCode)
+	name, ok := convertKeysym(C.xkb_state_key_get_one_sym(x.state, kc))
+	if !ok {
+		if latin, found := x.latinKeysym(kc); found {
+			name, ok = convertKeysym(latin)
+		}
+	}
+	return name, ok
+}
+
 func (x *Context) DispatchKey(keyCode uint32, state key.State) (events []event.Event) {
 	if x.state == nil {
 		return

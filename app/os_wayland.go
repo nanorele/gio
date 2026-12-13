@@ -58,6 +58,7 @@ import (
 #include "wayland_text_input.h"
 #include "wayland_xdg_shell.h"
 #include "wayland_xdg_decoration.h"
+#include "wayland_xdg_foreign.h"
 
 extern const struct wl_registry_listener gio_registry_listener;
 extern const struct wl_surface_listener gio_surface_listener;
@@ -99,6 +100,30 @@ type wlDisplay struct {
 	repeat        repeatState
 	poller        poller
 	readClipClose chan struct{}
+	closed        chan struct{}
+
+	keyTap       *WaylandKeyboardTap
+	keymapFormat uint32
+	keymapData   []byte
+}
+
+func (e WaylandViewEvent) TapKeyboard(tap *WaylandKeyboardTap) {
+	if e.Surface == nil {
+		return
+	}
+	v, ok := callbackMap.Load(e.Surface)
+	if !ok {
+		return
+	}
+	w, ok := v.(*window)
+	if !ok || w.disp == nil {
+		return
+	}
+	d := w.disp
+	d.keyTap = tap
+	if tap != nil && tap.Keymap != nil && d.keymapData != nil {
+		tap.Keymap(d.keymapFormat, d.keymapData)
+	}
 }
 
 type wlSeat struct {
@@ -134,7 +159,25 @@ type wlSeat struct {
 	source *C.struct_wl_data_source
 
 	content []byte
+
+	dnd wlDrag
 }
+
+type wlDrag struct {
+	offer  *C.struct_wl_data_offer
+	win    *window
+	pos    f32.Point
+	action C.uint32_t
+}
+
+type wlDrop struct {
+	offer  *C.struct_wl_data_offer
+	finish bool
+	pos    f32.Point
+	paths  []string
+}
+
+const uriListMime = "text/uri-list"
 
 type repeatState struct {
 	rate  int
@@ -206,8 +249,10 @@ type window struct {
 	config       Config
 	wsize        image.Point
 	inCompositor bool
+	wmMode       WindowMode
 
 	clipReads chan transfer.DataEvent
+	dropReads chan wlDrop
 
 	wakeups chan struct{}
 
@@ -232,7 +277,7 @@ type wlOutput struct {
 
 var callbackMap sync.Map
 
-var clipboardMimeTypes = []string{"text/plain;charset=utf8", "UTF8_STRING", "text/plain", "TEXT", "STRING"}
+var clipboardMimeTypes = []string{"text/plain;charset=utf-8", "text/plain;charset=utf8", "UTF8_STRING", "text/plain", "TEXT", "STRING"}
 
 var (
 	newWaylandEGLContext    func(w *window) (context, error)
@@ -285,7 +330,9 @@ func (d *wlDisplay) writeClipboard(content []byte) error {
 	s.source = C.wl_data_device_manager_create_data_source(d.dataDeviceManager)
 	C.wl_data_source_add_listener(s.source, &C.gio_data_source_listener, unsafe.Pointer(s.seat))
 	for _, mime := range clipboardMimeTypes {
-		C.wl_data_source_offer(s.source, C.CString(mime))
+		cmime := C.CString(mime)
+		C.wl_data_source_offer(s.source, cmime)
+		C.free(unsafe.Pointer(cmime))
 	}
 	C.wl_data_device_set_selection(s.dataDev, s.source, s.serial)
 	return nil
@@ -339,6 +386,7 @@ func (d *wlDisplay) createNativeWindow(options []Option) (*window, error) {
 		ppsp:      ppdp,
 		wakeups:   make(chan struct{}, 1),
 		clipReads: make(chan transfer.DataEvent, 1),
+		dropReads: make(chan wlDrop, 4),
 	}
 	// Checks d.decor, not w.decor (still nil here, unlike upstream 84cf1a3e assumes),
 	// so the first Configure(Decorated(false)) sees a change and sends set_mode(CLIENT_SIDE).
@@ -350,6 +398,7 @@ func (d *wlDisplay) createNativeWindow(options []Option) (*window, error) {
 	}
 	C.wl_surface_set_buffer_scale(w.surf, C.int32_t(w.scale))
 	callbackStore(unsafe.Pointer(w.surf), w)
+	trackExports(d.disp, w.surf)
 	w.wmSurf = C.xdg_wm_base_get_xdg_surface(d.wm, w.surf)
 	if w.wmSurf == nil {
 		w.destroy()
@@ -456,7 +505,7 @@ func gio_onSeatCapabilities(data unsafe.Pointer, seat *C.struct_wl_seat, caps C.
 
 func (s *wlSeat) flushOffers() {
 	for o := range s.offers {
-		if o == s.clipboard {
+		if o == s.clipboard || o == s.dnd.offer {
 			continue
 		}
 
@@ -535,7 +584,10 @@ func gio_onXdgSurfaceConfigure(data unsafe.Pointer, wmSurf *C.struct_xdg_surface
 	w := callbackLoad(data).(*window)
 	w.serial = serial
 	C.xdg_surface_ack_configure(wmSurf, serial)
-	w.configured = true
+	if !w.configured {
+		w.configured = true
+		w.setWindowConstraints()
+	}
 	w.draw(true)
 }
 
@@ -548,9 +600,61 @@ func gio_onToplevelClose(data unsafe.Pointer, topLvl *C.struct_xdg_toplevel) {
 //export gio_onToplevelConfigure
 func gio_onToplevelConfigure(data unsafe.Pointer, topLvl *C.struct_xdg_toplevel, width, height C.int32_t, states *C.struct_wl_array) {
 	w := callbackLoad(data).(*window)
-	if width != 0 && height != 0 {
+	mode := Windowed
+	if states != nil && states.data != nil {
+		n := int(states.size) / int(unsafe.Sizeof(C.uint32_t(0)))
+		for _, st := range unsafe.Slice((*C.uint32_t)(states.data), n) {
+			switch st {
+			case C.XDG_TOPLEVEL_STATE_FULLSCREEN:
+				mode = Fullscreen
+			case C.XDG_TOPLEVEL_STATE_MAXIMIZED:
+				if mode != Fullscreen {
+					mode = Maximized
+				}
+			}
+		}
+	}
+	sized := width != 0 && height != 0
+	if sized {
 		w.size = image.Pt(int(width), int(height))
 		w.updateOpaqueRegion()
+	}
+	w.setMode(mode, sized)
+}
+
+func (w *window) setMode(mode WindowMode, sized bool) {
+	prev := w.config.Mode
+	w.wmMode = mode
+	if prev == Minimized || prev == mode {
+		return
+	}
+	switch {
+	case prev == Windowed:
+		if w.config.Size != (image.Point{}) {
+			w.wsize = w.config.Size
+		}
+	case mode == Windowed && !sized && w.wsize != (image.Point{}):
+		w.size = w.wsize.Div(w.scale)
+		w.updateOpaqueRegion()
+	}
+	w.config.Mode = mode
+	w.ProcessEvent(ConfigEvent{Config: w.config})
+}
+
+func (w *window) windowedSize(cnf Config) image.Point {
+	if w.config.Size != (image.Point{}) {
+		return w.config.Size
+	}
+	size := cnf.Size
+	if size != (image.Point{}) && !cnf.Decorated {
+		size.Y += int(cnf.decoHeight) * w.scale
+	}
+	return size
+}
+
+func (w *window) restoreSize() {
+	if w.wsize != (image.Point{}) {
+		w.size = w.wsize.Div(w.scale)
 	}
 }
 
@@ -629,7 +733,7 @@ func gio_onSurfaceEnter(data unsafe.Pointer, surf *C.struct_wl_surface, output *
 	w.updateOutputs()
 	if w.config.Mode == Minimized {
 
-		w.config.Mode = Windowed
+		w.config.Mode = w.wmMode
 		w.ProcessEvent(ConfigEvent{Config: w.config})
 	}
 }
@@ -702,6 +806,13 @@ func gio_onDataOfferSourceActions(data unsafe.Pointer, offer *C.struct_wl_data_o
 
 //export gio_onDataOfferAction
 func gio_onDataOfferAction(data unsafe.Pointer, offer *C.struct_wl_data_offer, act C.uint32_t) {
+	v, ok := callbackMap.Load(data)
+	if !ok {
+		return
+	}
+	if s, ok := v.(*wlSeat); ok && s.dnd.offer == offer {
+		s.dnd.action = act
+	}
 }
 
 //export gio_onDataDeviceOffer
@@ -716,19 +827,124 @@ func gio_onDataDeviceOffer(data unsafe.Pointer, dataDev *C.struct_wl_data_device
 func gio_onDataDeviceEnter(data unsafe.Pointer, dataDev *C.struct_wl_data_device, serial C.uint32_t, surf *C.struct_wl_surface, x, y C.wl_fixed_t, id *C.struct_wl_data_offer) {
 	s := callbackLoad(data).(*wlSeat)
 	s.serial = serial
+	s.endDrag()
+	var w *window
+	if v, ok := callbackMap.Load(unsafe.Pointer(surf)); ok {
+		w, _ = v.(*window)
+	}
+	files := false
+	if id != nil {
+		for _, mime := range s.offers[id] {
+			if mime == uriListMime {
+				files = true
+				break
+			}
+		}
+	}
+	if id != nil && (w == nil || !files) {
+		C.wl_data_offer_accept(id, serial, nil)
+	}
+	if w != nil && files {
+		mime := C.CString(uriListMime)
+		C.wl_data_offer_accept(id, serial, mime)
+		C.free(unsafe.Pointer(mime))
+		if C.wl_data_offer_get_version(id) >= 3 {
+			C.wl_data_offer_set_actions(id, C.WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY, C.WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY)
+		}
+		s.dnd = wlDrag{offer: id, win: w, pos: w.dragPos(x, y)}
+		w.ProcessEvent(DragFilesEvent{Position: s.dnd.pos, Active: true})
+	}
 	s.flushOffers()
+}
+
+func (w *window) dragPos(x, y C.wl_fixed_t) f32.Point {
+	return f32.Point{X: fromFixed(x) * float32(w.scale), Y: fromFixed(y) * float32(w.scale)}
+}
+
+func (s *wlSeat) endDrag() {
+	d := s.dnd
+	s.dnd = wlDrag{}
+	if d.win != nil {
+		d.win.ProcessEvent(DragFilesEvent{Active: false})
+	}
 }
 
 //export gio_onDataDeviceLeave
 func gio_onDataDeviceLeave(data unsafe.Pointer, dataDev *C.struct_wl_data_device) {
+	s := callbackLoad(data).(*wlSeat)
+	s.endDrag()
+	s.flushOffers()
 }
 
 //export gio_onDataDeviceMotion
 func gio_onDataDeviceMotion(data unsafe.Pointer, dataDev *C.struct_wl_data_device, t C.uint32_t, x, y C.wl_fixed_t) {
+	s := callbackLoad(data).(*wlSeat)
+	if w := s.dnd.win; w != nil {
+		s.dnd.pos = w.dragPos(x, y)
+		w.ProcessEvent(DragFilesEvent{Position: s.dnd.pos, Active: true})
+	}
 }
 
 //export gio_onDataDeviceDrop
 func gio_onDataDeviceDrop(data unsafe.Pointer, dataDev *C.struct_wl_data_device) {
+	s := callbackLoad(data).(*wlSeat)
+	d := s.dnd
+	s.endDrag()
+	if d.offer == nil || d.win == nil {
+		return
+	}
+	delete(s.offers, d.offer)
+	w := d.win
+	drop := wlDrop{offer: d.offer, pos: d.pos}
+	drop.finish = C.wl_data_offer_get_version(d.offer) >= 3 && d.action != C.WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE
+	r, pw, err := os.Pipe()
+	if err != nil {
+		w.finishDrop(drop)
+		return
+	}
+	mime := C.CString(uriListMime)
+	C.wl_data_offer_receive(d.offer, mime, C.int(pw.Fd()))
+	C.free(unsafe.Pointer(mime))
+	C.wl_display_flush(s.disp.disp)
+	pw.Close()
+	disp := s.disp
+	closed := disp.closed
+	go func() {
+		defer r.Close()
+		drop.paths = readDropPaths(r, dropReadTimeout)
+		select {
+		case <-closed:
+			return
+		default:
+		}
+		select {
+		case w.dropReads <- drop:
+			disp.wakeup()
+		case <-closed:
+		}
+	}()
+}
+
+const dropReadTimeout = 15 * time.Second
+
+func readDropPaths(r *os.File, timeout time.Duration) []string {
+	_ = r.SetReadDeadline(time.Now().Add(timeout))
+	raw, err := io.ReadAll(io.LimitReader(r, 4<<20))
+	if err != nil {
+		return nil
+	}
+	return parseURIList(string(raw))
+}
+
+func (w *window) finishDrop(drop wlDrop) {
+	if drop.finish && len(drop.paths) > 0 {
+		C.wl_data_offer_finish(drop.offer)
+	}
+	callbackDelete(unsafe.Pointer(drop.offer))
+	C.wl_data_offer_destroy(drop.offer)
+	if len(drop.paths) > 0 {
+		w.ProcessEvent(DropFilesEvent{Paths: drop.paths, Position: drop.pos})
+	}
 }
 
 //export gio_onDataDeviceSelection
@@ -899,7 +1115,7 @@ func gio_onPointerButton(data unsafe.Pointer, p *C.struct_wl_pointer, serial, t,
 			return
 		}
 		act, ok := w.w.ActionAt(w.lastPos)
-		if ok && w.config.Mode == Windowed {
+		if ok && w.config.Mode != Fullscreen {
 			switch act {
 			case system.ActionMove:
 				w.move(serial)
@@ -1017,6 +1233,18 @@ func (w *window) ReadClipboard() {
 	w.disp.readClipClose = make(chan struct{})
 	r, err := w.disp.readClipboard()
 	if r == nil || err != nil {
+		e := transfer.DataEvent{
+			Type: "application/text",
+			Open: func() io.ReadCloser {
+				return io.NopCloser(bytes.NewReader(nil))
+			},
+		}
+		select {
+		case w.clipReads <- e:
+			w.disp.wakeup()
+		default:
+			w.disp.readClipClose = nil
+		}
 		return
 	}
 
@@ -1055,7 +1283,9 @@ func (w *window) Configure(options []Option) {
 		case Minimized, Fullscreen:
 		default:
 			w.config.Mode = Fullscreen
-			w.wsize = w.config.Size
+			if prev.Mode == Windowed {
+				w.wsize = w.windowedSize(cnf)
+			}
 			C.xdg_toplevel_set_fullscreen(w.topLvl, nil)
 		}
 	case Minimized:
@@ -1070,7 +1300,9 @@ func (w *window) Configure(options []Option) {
 		case Minimized, Fullscreen:
 		default:
 			w.config.Mode = Maximized
-			w.wsize = w.config.Size
+			if prev.Mode == Windowed {
+				w.wsize = w.windowedSize(cnf)
+			}
 			C.xdg_toplevel_set_maximized(w.topLvl)
 			w.setTitle(prev, cnf)
 		}
@@ -1078,13 +1310,13 @@ func (w *window) Configure(options []Option) {
 		switch prev.Mode {
 		case Fullscreen:
 			w.config.Mode = Windowed
-			w.size = w.wsize.Div(w.scale)
+			w.restoreSize()
 			C.xdg_toplevel_unset_fullscreen(w.topLvl)
 		case Minimized:
 			w.config.Mode = Windowed
 		case Maximized:
 			w.config.Mode = Windowed
-			w.size = w.wsize.Div(w.scale)
+			w.restoreSize()
 			C.xdg_toplevel_unset_maximized(w.topLvl)
 		}
 		w.setTitle(prev, cnf)
@@ -1093,6 +1325,8 @@ func (w *window) Configure(options []Option) {
 			w.config.Size.Y += int(w.decoHeight()) * w.scale
 			w.size = w.config.Size.Div(w.scale)
 		}
+	}
+	if w.config.MinSize != cnf.MinSize || w.config.MaxSize != cnf.MaxSize || cnf.Mode == Windowed {
 		w.config.MinSize = cnf.MinSize
 		w.config.MaxSize = cnf.MaxSize
 		w.setWindowConstraints()
@@ -1144,7 +1378,7 @@ func (w *window) Perform(actions system.Action) {
 		case system.ActionClose:
 			w.closing = true
 		case system.ActionMove:
-			if w.pointerBtns&pointer.ButtonPrimary != 0 && w.config.Mode == Windowed {
+			if w.pointerBtns&pointer.ButtonPrimary != 0 && w.config.Mode != Fullscreen {
 				w.move(w.disp.seat.primaryPressSerial)
 			}
 		}
@@ -1222,6 +1456,14 @@ func gio_onKeyboardKeymap(data unsafe.Pointer, keyboard *C.struct_wl_keyboard, f
 
 		panic(err)
 	}
+	d := s.disp
+	buf := make([]byte, int(size))
+	if n, err := syscall.Pread(int(fd), buf, 0); err == nil && n > 0 {
+		d.keymapFormat, d.keymapData = uint32(format), buf[:n]
+		if tap := d.keyTap; tap != nil && tap.Keymap != nil {
+			tap.Keymap(d.keymapFormat, d.keymapData)
+		}
+	}
 }
 
 //export gio_onKeyboardEnter
@@ -1252,6 +1494,12 @@ func gio_onKeyboardKey(data unsafe.Pointer, keyboard *C.struct_wl_keyboard, seri
 	w := s.keyboardFocus
 	t := time.Duration(timestamp) * time.Millisecond
 	s.disp.repeat.Stop(t)
+	if tap := s.disp.keyTap; tap != nil && tap.Key != nil {
+		name, _ := s.disp.xkb.KeyName(mapXKBKeycode(uint32(keyCode)))
+		if tap.Key(uint32(keyCode), state == C.WL_KEYBOARD_KEY_STATE_PRESSED, name, s.disp.xkb.Modifiers()) {
+			return
+		}
+	}
 	w.resetFling()
 	kc := mapXKBKeycode(uint32(keyCode))
 	ks := mapXKBKeyState(uint32(state))
@@ -1394,6 +1642,8 @@ func (w *window) dispatch() {
 	case e := <-w.clipReads:
 		w.disp.readClipClose = nil
 		w.ProcessEvent(e)
+	case drop := <-w.dropReads:
+		w.finishDrop(drop)
 	case <-w.wakeups:
 		w.w.Invalidate()
 	default:
@@ -1511,6 +1761,9 @@ func (d *wlDisplay) wakeup() {
 }
 
 func (w *window) destroy() {
+	if w.surf != nil {
+		dropExports(w.surf)
+	}
 	if w.lastFrameCallback != nil {
 		C.wl_callback_destroy(w.lastFrameCallback)
 		w.lastFrameCallback = nil
@@ -1546,6 +1799,9 @@ func gio_onKeyboardModifiers(data unsafe.Pointer, keyboard *C.struct_wl_keyboard
 		return
 	}
 	d.xkb.UpdateMask(uint32(depressed), uint32(latched), uint32(locked), uint32(group), uint32(group), uint32(group))
+	if tap := d.keyTap; tap != nil && tap.Modifiers != nil {
+		tap.Modifiers(uint32(depressed), uint32(latched), uint32(locked), uint32(group))
+	}
 }
 
 //export gio_onKeyboardRepeatInfo
@@ -1838,6 +2094,7 @@ func newWLDisplay() (*wlDisplay, error) {
 	d := &wlDisplay{
 		outputMap:    make(map[C.uint32_t]*C.struct_wl_output),
 		outputConfig: make(map[*C.struct_wl_output]*wlOutput),
+		closed:       make(chan struct{}),
 	}
 	pipe := make([]int, 2)
 	if err := syscall.Pipe2(pipe, syscall.O_NONBLOCK|syscall.O_CLOEXEC); err != nil {
@@ -1871,6 +2128,11 @@ func newWLDisplay() (*wlDisplay, error) {
 }
 
 func (d *wlDisplay) destroy() {
+	d.keyTap = nil
+	if d.closed != nil {
+		close(d.closed)
+		d.closed = nil
+	}
 	if d.readClipClose != nil {
 		close(d.readClipClose)
 		d.readClipClose = nil
@@ -1925,4 +2187,67 @@ func fromFixed(v C.wl_fixed_t) float32 {
 	b := ((1023 + 44) << 52) + (1 << 51) + uint64(v)
 	f := math.Float64frombits(b) - (3 << 43)
 	return float32(f)
+}
+
+type wlExported struct {
+	dpy   *C.struct_wl_display
+	state []unsafe.Pointer
+}
+
+var wlExports = struct {
+	sync.Mutex
+	surfaces map[unsafe.Pointer]*wlExported
+}{surfaces: make(map[unsafe.Pointer]*wlExported)}
+
+func trackExports(dpy *C.struct_wl_display, surf *C.struct_wl_surface) {
+	wlExports.Lock()
+	wlExports.surfaces[unsafe.Pointer(surf)] = &wlExported{dpy: dpy}
+	wlExports.Unlock()
+}
+
+func dropExports(surf *C.struct_wl_surface) {
+	wlExports.Lock()
+	defer wlExports.Unlock()
+	ex := wlExports.surfaces[unsafe.Pointer(surf)]
+	if ex == nil {
+		return
+	}
+	delete(wlExports.surfaces, unsafe.Pointer(surf))
+	for _, state := range ex.state {
+		C.gio_wl_export_release(ex.dpy, state)
+	}
+}
+
+func (e WaylandViewEvent) PortalHandle() (string, func()) {
+	if !e.Valid() {
+		return "", func() {}
+	}
+	wlExports.Lock()
+	defer wlExports.Unlock()
+	ex := wlExports.surfaces[e.Surface]
+	if ex == nil || unsafe.Pointer(ex.dpy) != e.Display {
+		return "", func() {}
+	}
+	var state unsafe.Pointer
+	handle := C.gio_wl_export_surface(ex.dpy, (*C.struct_wl_surface)(e.Surface), &state)
+	if handle == nil {
+		return "", func() {}
+	}
+	defer C.free(unsafe.Pointer(handle))
+	ex.state = append(ex.state, state)
+	surf := e.Surface
+	return "wayland:" + C.GoString(handle), func() {
+		wlExports.Lock()
+		defer wlExports.Unlock()
+		if wlExports.surfaces[surf] != ex {
+			return
+		}
+		for i, s := range ex.state {
+			if s == state {
+				ex.state = append(ex.state[:i], ex.state[i+1:]...)
+				C.gio_wl_export_release(ex.dpy, state)
+				return
+			}
+		}
+	}
 }

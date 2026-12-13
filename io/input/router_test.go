@@ -355,6 +355,19 @@ func TestClipboardReadCmd(t *testing.T) {
 	}
 }
 
+func TestClipboardReadCmdRetriesPendingTag(t *testing.T) {
+	r := new(Router)
+	h := new(int)
+	r.Source().Execute(clipboard.ReadCmd{Tag: h})
+	if !r.ClipboardRequested() {
+		t.Fatal("ClipboardRequested should be true after ReadCmd")
+	}
+	r.Source().Execute(clipboard.ReadCmd{Tag: h})
+	if !r.ClipboardRequested() {
+		t.Fatal("a repeated ReadCmd for a tag that never got its data must request the clipboard again")
+	}
+}
+
 func TestWakeupAtStoresEarliestTime(t *testing.T) {
 	r := new(Router)
 	now := time.Now()

@@ -54,6 +54,7 @@ func (q *clipboardQueue) ProcessWriteClipboard(req clipboard.WriteCmd) {
 
 func (q *clipboardQueue) ProcessReadClipboard(state clipboardState, tag event.Tag) clipboardState {
 	if slices.Contains(state.receivers, tag) {
+		q.requested = true
 		return state
 	}
 	n := len(state.receivers)
