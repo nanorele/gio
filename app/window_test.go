@@ -695,3 +695,31 @@ var _ driver = (*stubDriver)(nil)
 
 // Compile-time check that DestroyEvent satisfies event.Event from system.go.
 var _ event.Event = DestroyEvent{Err: nil}
+
+func TestInvalidateDuringAFrameReachesTheDriver(t *testing.T) {
+	w := newTestWindow()
+	d := &stubDriver{}
+	w.driver = d
+	if _, ok := w.nextEvent(); ok {
+		t.Fatal("a new window had an event waiting")
+	}
+	w.Invalidate()
+	w.Invalidate()
+	if d.invalidated != 1 {
+		t.Fatalf("the driver was woken %d times for one pending frame, want 1", d.invalidated)
+	}
+	w.coalesced.frame = &frameEvent{}
+	if e, ok := w.nextEvent(); !ok {
+		t.Fatal("the frame was not handed out")
+	} else if _, isFrame := e.(FrameEvent); !isFrame {
+		t.Fatalf("got %T, want the frame", e)
+	}
+	w.Invalidate()
+	if d.invalidated != 2 {
+		t.Fatalf("an invalidation that arrived while the frame was being laid out did not reach the driver (woken %d times)", d.invalidated)
+	}
+	w.Invalidate()
+	if d.invalidated != 2 {
+		t.Fatalf("the driver was woken %d times for one more pending frame, want 2", d.invalidated)
+	}
+}

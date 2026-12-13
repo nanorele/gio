@@ -603,6 +603,9 @@ func (w *Window) nextEvent() (event.Event, bool) {
 		e := *s.frame
 		s.frame = nil
 		s.framePending = true
+		w.invMu.Lock()
+		w.mayInvalidate = w.driver != nil
+		w.invMu.Unlock()
 		return e.FrameEvent, true
 	case s.wakeup:
 		return wakeupEvent{}, true
