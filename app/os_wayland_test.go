@@ -5,8 +5,12 @@
 package app
 
 import (
+	"bytes"
+	"errors"
 	"image"
+	"io"
 	"os"
+	"syscall"
 	"testing"
 	"time"
 
@@ -123,6 +127,125 @@ func TestWaylandReadDropPaths(t *testing.T) {
 		}
 		if took := time.Since(began); took > 3*time.Second {
 			t.Fatalf("readDropPaths took %v to give up", took)
+		}
+	})
+}
+
+func selectionPipe(t *testing.T) (*os.File, int) {
+	t.Helper()
+	var p [2]int
+	if err := syscall.Pipe2(p[:], syscall.O_CLOEXEC|syscall.O_NONBLOCK); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.SetNonblock(p[0], false); err != nil {
+		t.Fatal(err)
+	}
+	r := os.NewFile(uintptr(p[0]), "selection reader")
+	t.Cleanup(func() { r.Close() })
+	return r, p[1]
+}
+
+func selectionContent(n int) []byte {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = byte(i*31 + i>>8 + i>>16)
+	}
+	return b
+}
+
+func TestWaylandSendSelection(t *testing.T) {
+	t.Run("content larger than the pipe buffer arrives whole", func(t *testing.T) {
+		for _, size := range []int{0, 1, 65536, 65537, 1 << 20, 5<<20 + 3} {
+			r, fd := selectionPipe(t)
+			content := selectionContent(size)
+			sent := make(chan error, 1)
+			go func() { sent <- sendSelection(fd, content, 5*time.Second) }()
+			time.Sleep(20 * time.Millisecond)
+			got, err := io.ReadAll(r)
+			if err != nil {
+				t.Fatalf("size %d: read: %v", size, err)
+			}
+			if err := <-sent; err != nil {
+				t.Fatalf("size %d: send: %v", size, err)
+			}
+			if !bytes.Equal(got, content) {
+				t.Fatalf("size %d: reader got %d bytes, equal = false", size, len(got))
+			}
+		}
+	})
+	t.Run("a slow reader still gets everything", func(t *testing.T) {
+		r, fd := selectionPipe(t)
+		content := selectionContent(300 << 10)
+		sent := make(chan error, 1)
+		go func() { sent <- sendSelection(fd, content, 2*time.Second) }()
+		var got []byte
+		buf := make([]byte, 16<<10)
+		for {
+			time.Sleep(5 * time.Millisecond)
+			n, err := r.Read(buf)
+			got = append(got, buf[:n]...)
+			if err != nil {
+				break
+			}
+		}
+		if err := <-sent; err != nil {
+			t.Fatalf("send: %v", err)
+		}
+		if !bytes.Equal(got, content) {
+			t.Fatalf("reader got %d of %d bytes", len(got), len(content))
+		}
+	})
+	t.Run("a reader that stalls is given up on and sees the end", func(t *testing.T) {
+		r, fd := selectionPipe(t)
+		content := selectionContent(1 << 20)
+		began := time.Now()
+		err := sendSelection(fd, content, 150*time.Millisecond)
+		if err == nil {
+			t.Fatal("send to a reader that never reads reported success")
+		}
+		if took := time.Since(began); took > 3*time.Second {
+			t.Fatalf("send took %v to give up", took)
+		}
+		done := make(chan int, 1)
+		go func() {
+			got, _ := io.ReadAll(r)
+			done <- len(got)
+		}()
+		select {
+		case n := <-done:
+			if n == 0 || n >= len(content) {
+				t.Fatalf("reader drained %d bytes of a transfer that was cut short", n)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("the pipe stayed open after the transfer was abandoned")
+		}
+	})
+	t.Run("a reader that went away ends the transfer at once", func(t *testing.T) {
+		r, fd := selectionPipe(t)
+		r.Close()
+		began := time.Now()
+		err := sendSelection(fd, selectionContent(1<<20), 5*time.Second)
+		if !errors.Is(err, syscall.EPIPE) {
+			t.Fatalf("send = %v, want EPIPE", err)
+		}
+		if took := time.Since(began); took > time.Second {
+			t.Fatalf("send took %v", took)
+		}
+	})
+	t.Run("a blocking descriptor is handled the same way", func(t *testing.T) {
+		r, fd := selectionPipe(t)
+		if err := syscall.SetNonblock(fd, false); err != nil {
+			t.Fatal(err)
+		}
+		content := selectionContent(1 << 20)
+		sent := make(chan error, 1)
+		go func() { sent <- sendSelection(fd, content, 5*time.Second) }()
+		got, _ := io.ReadAll(r)
+		if err := <-sent; err != nil {
+			t.Fatalf("send: %v", err)
+		}
+		if !bytes.Equal(got, content) {
+			t.Fatalf("reader got %d of %d bytes", len(got), len(content))
 		}
 	})
 }

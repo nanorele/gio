@@ -1847,10 +1847,31 @@ func gio_onDataSourceTarget(data unsafe.Pointer, source *C.struct_wl_data_source
 func gio_onDataSourceSend(data unsafe.Pointer, source *C.struct_wl_data_source, mime *C.char, fd C.int32_t) {
 	s := callbackLoad(data).(*wlSeat)
 	content := s.content
-	go func() {
-		defer syscall.Close(int(fd))
-		syscall.Write(int(fd), content)
-	}()
+	go sendSelection(int(fd), content, selectionStall)
+}
+
+const (
+	selectionStall = 15 * time.Second
+	selectionChunk = 64 << 10
+)
+
+func sendSelection(fd int, content []byte, stall time.Duration) error {
+	_ = syscall.SetNonblock(fd, true)
+	f := os.NewFile(uintptr(fd), "selection")
+	if f == nil {
+		return syscall.EBADF
+	}
+	defer f.Close()
+	for len(content) > 0 {
+		n := min(len(content), selectionChunk)
+		_ = f.SetWriteDeadline(time.Now().Add(stall))
+		m, err := f.Write(content[:n])
+		content = content[m:]
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 //export gio_onDataSourceCancelled
